@@ -41,6 +41,7 @@ import (
 	pipelineInformer "github.com/tektoncd/operator/pkg/client/informers/externalversions/operator/v1alpha1"
 	tektonresultconciler "github.com/tektoncd/operator/pkg/client/injection/reconciler/operator/v1alpha1/tektonresult"
 	"github.com/tektoncd/operator/pkg/reconciler/common"
+	"github.com/tektoncd/operator/pkg/reconciler/common/networkpolicy"
 	"github.com/tektoncd/operator/pkg/reconciler/kubernetes/tektoninstallerset"
 	"github.com/tektoncd/operator/pkg/reconciler/shared/hash"
 	corev1 "k8s.io/api/core/v1"
@@ -80,6 +81,8 @@ type Reconciler struct {
 
 	operatorVersion string
 	resultsVersion  string
+	// platformParams holds platform-specific values for building NetworkPolicy rules
+	platformParams networkpolicy.PlatformParams
 }
 
 // Check that our Reconciler implements controller.Reconciler
@@ -110,6 +113,11 @@ func (r *Reconciler) FinalizeKind(ctx context.Context, original *v1alpha1.Tekton
 			LabelSelector: labelSelector,
 		}); err != nil {
 		logger.Error("Failed to delete installer set created by TektonResult", err)
+		return err
+	}
+
+	if err := r.installerSetClient.CleanupCustomSet(ctx, "results-network-policies"); err != nil {
+		logger.Error("failed to cleanup results network policies installerset: ", err)
 		return err
 	}
 
@@ -232,6 +240,22 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, tr *v1alpha1.TektonResul
 	tr.Status.MarkPreReconcilerComplete()
 	logger.Info("PreReconciliation completed successfully")
 
+	// Apply NetworkPolicies before creating or waiting on the Results installer
+	// set. That set becomes Ready only after its Jobs complete, so reconciling
+	// policies afterward deadlocks an upgrade that both tightens Postgres
+	// ingress and adds tekton-results-db-migrate
+	logger.Info("Reconciling Results NetworkPolicies before the Results installer set")
+	if err := r.reconcileNetworkPolicies(ctx, tr); err != nil {
+		if err == v1alpha1.REQUEUE_EVENT_AFTER {
+			logger.Info("NetworkPolicy reconciliation requested requeue")
+			return err
+		}
+		msg := fmt.Sprintf("NetworkPolicy reconciliation failed: %s", err.Error())
+		logger.Errorw("NetworkPolicy reconciliation failed", "error", err)
+		tr.Status.MarkInstallerSetNotReady(msg)
+		return nil
+	}
+
 	// Check if an tektoninstallerset already exists, if not then create
 	labelSelector, err := common.LabelSelector(ls)
 	if err != nil {
@@ -276,6 +300,16 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, tr *v1alpha1.TektonResul
 		}
 		logger.Errorw("Failed to get existing installer set", "name", existingInstallerSet, "error", err)
 		return err
+	}
+
+	// If the installer set is being deleted (e.g. leftover from a previous profile
+	// that included Result, such as lite → basic transition), wait for it to be
+	// fully removed before proceeding. Using a dying set causes the reconciler to
+	// loop forever because the set can never become Ready.
+	if installedTIS.DeletionTimestamp != nil {
+		logger.Infow("Existing installer set is being deleted, waiting for cleanup", "name", existingInstallerSet)
+		tr.Status.MarkInstallerSetNotReady("Waiting for previous installer set to be deleted")
+		return v1alpha1.REQUEUE_EVENT_AFTER
 	}
 
 	installerSetTargetNamespace := installedTIS.Annotations[v1alpha1.TargetNamespaceKey]

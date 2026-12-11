@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +50,12 @@ func isCacheableRequest(req *http.Request) bool {
 	return false
 }
 
-func isCacheableResponse(res *http.Response) bool {
+// isCacheableResponse reports whether res may be cached. Responses with a status code in extraStatuses are cached
+// even if they would not be by default.
+func isCacheableResponse(res *http.Response, extraStatuses []int) bool {
+	if slices.Contains(extraStatuses, res.StatusCode) {
+		return true
+	}
 	return res.StatusCode < 500 && res.StatusCode != 403
 }
 
@@ -101,16 +108,22 @@ func (crt cacheRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		crt.fs.ttl = reqTTL
 	}
 
+	statuses := requestCacheStatuses(req)
 	key, keyErr := cacheKey(req)
 	if keyErr == nil {
 		if res, err := crt.fs.read(key); err == nil {
-			res.Request = req
-			return res, nil
+			// The cache key does not cover the allowed statuses, so a response cached for a request that opted into
+			// caching its status must not be served to a request that did not.
+			if isCacheableResponse(res, statuses) {
+				res.Request = req
+				return res, nil
+			}
+			res.Body.Close()
 		}
 	}
 
 	res, err := crt.rt.RoundTrip(req)
-	if err == nil && keyErr == nil && isCacheableResponse(res) {
+	if err == nil && keyErr == nil && isCacheableResponse(res, statuses) {
 		_ = crt.fs.store(key, res)
 	}
 
@@ -120,9 +133,27 @@ func (crt cacheRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return res, err
 }
 
+// requestCacheStatuses returns the status codes listed in the request's X-GH-CACHE-STATUSES header, which lets an
+// individual request cache responses that are not cached by default, such as 403 responses. The header value is a
+// comma-separated list of status codes, for example "403,404". Entries that are not valid status codes are ignored.
+func requestCacheStatuses(req *http.Request) []int {
+	var statuses []int
+	for s := range strings.SplitSeq(req.Header.Get("X-GH-CACHE-STATUSES"), ",") {
+		status, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || status < 100 || status > 999 {
+			continue
+		}
+		statuses = append(statuses, status)
+	}
+	return statuses
+}
+
 // Allow an individual request to override cache options.
 func requestCacheOptions(req *http.Request) (string, time.Duration) {
 	var dur time.Duration
+	// Added alongside the TTL header in https://github.com/cli/go-gh/pull/49.
+	// No production consumer of the directory override is known; retain it for
+	// compatibility.
 	dir := req.Header.Get("X-GH-CACHE-DIR")
 	ttl := req.Header.Get("X-GH-CACHE-TTL")
 	if ttl != "" {
@@ -170,46 +201,91 @@ func (fs *fileStorage) read(key string) (*http.Response, error) {
 	return res, err
 }
 
-func (fs *fileStorage) store(key string, res *http.Response) (storeErr error) {
-	cacheFile := fs.filePath(key)
-
+func (fs *fileStorage) store(key string, res *http.Response) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if storeErr = os.MkdirAll(filepath.Dir(cacheFile), 0755); storeErr != nil {
-		return
+	cacheFilePath := fs.filePath(key)
+	dir := filepath.Dir(cacheFilePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
 	}
 
-	var f *os.File
-	if f, storeErr = os.OpenFile(cacheFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600); storeErr != nil {
-		return
+	// Finish writing before publishing the entry. Same-directory rename gives
+	// atomic replacement on Unix; it is best-effort on other platforms.
+	tmpCacheFile, err := os.CreateTemp(dir, ".gh-cache-*")
+	if err != nil {
+		return err
 	}
-
+	tmpCacheFileName := tmpCacheFile.Name()
+	// Clean up on errors and panics too. After a successful rename, the
+	// temporary path no longer exists, so removing it is harmless.
 	defer func() {
-		if err := f.Close(); storeErr == nil && err != nil {
-			storeErr = err
-		}
+		_ = tmpCacheFile.Close()
+		_ = os.Remove(tmpCacheFileName)
 	}()
 
-	var origBody io.ReadCloser
-	if res.Body != nil {
-		origBody, res.Body = copyStream(res.Body)
-		defer res.Body.Close()
+	if err := writeCacheResponse(tmpCacheFile, res); err != nil {
+		return err
+	}
+	if err := tmpCacheFile.Close(); err != nil {
+		return err
 	}
 
-	storeErr = res.Write(f)
-	if origBody != nil {
-		res.Body = origBody
-	}
-
-	return
+	return renameCacheFile(tmpCacheFileName, cacheFilePath)
 }
 
-func copyStream(r io.ReadCloser) (io.ReadCloser, io.ReadCloser) {
-	b := &bytes.Buffer{}
-	nr := io.TeeReader(r, b)
-	return io.NopCloser(b), &readCloser{
-		Reader: nr,
-		Closer: r,
+func writeCacheResponse(w io.Writer, res *http.Response) error {
+	if res.Body == nil {
+		// Serialize the HTTP response headers only, since there is no body.
+		return res.Write(w)
+	}
+
+	// Buffer the bytes consumed during serialization so the caller can replay
+	// them. Restore the replay reader even if writing fails or panics.
+	buffer := &bytes.Buffer{}
+	recorder := &errorRecordingReader{Reader: io.TeeReader(res.Body, buffer)}
+	source := &readCloser{Reader: recorder, Closer: res.Body}
+	res.Body = source
+	defer source.Close()
+	defer func() {
+		res.Body = io.NopCloser(&errorReplayingReader{Reader: buffer, err: recorder.err})
+	}()
+
+	return res.Write(w)
+}
+
+type errorRecordingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *errorRecordingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+type errorReplayingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *errorReplayingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF && r.err != nil {
+		err = r.err
+		r.err = nil
+	}
+	return n, err
+}
+
+func copyStream(body io.ReadCloser) (replay, source io.ReadCloser) {
+	buffer := &bytes.Buffer{}
+	return io.NopCloser(buffer), &readCloser{
+		Reader: io.TeeReader(body, buffer),
+		Closer: body,
 	}
 }
