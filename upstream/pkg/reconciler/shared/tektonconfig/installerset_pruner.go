@@ -28,6 +28,7 @@ import (
 	"github.com/tektoncd/operator/pkg/reconciler/common"
 	"github.com/tektoncd/operator/pkg/reconciler/kubernetes/tektoninstallerset"
 	"github.com/tektoncd/operator/pkg/reconciler/shared/hash"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"knative.dev/pkg/logging"
 )
@@ -124,6 +125,17 @@ func (r *Reconciler) reconcilePrunerInstallerSet(ctx context.Context, tc *v1alph
 			}
 			// set create installerSet flag
 			createInstallerSet = true
+		} else if tektoninstallerset.EnsureReleaseVersionLabel(actualInstallerSet, r.operatorVersion) {
+			// Manifest is unchanged, so keep the set. The release label still
+			// has to move to this operator version or upgrade checks report
+			// the previous release as leftover.
+			logger := logging.FromContext(ctx)
+			logger.Infow("updating pruner installer set release version",
+				"name", actualInstallerSetName,
+				"version", r.operatorVersion)
+			if _, err := r.operatorClientSet.OperatorV1alpha1().TektonInstallerSets().Update(ctx, actualInstallerSet, metav1.UpdateOptions{}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -132,6 +144,48 @@ func (r *Reconciler) reconcilePrunerInstallerSet(ctx context.Context, tc *v1alph
 		return r.createPrunerInstallerSet(ctx, tc)
 	}
 
+	return nil
+}
+
+func isCronPrunerInstallerSet(set *v1alpha1.TektonInstallerSet) bool {
+	labels := set.GetLabels()
+	return labels[v1alpha1.CreatedByKey] == labelCreatedByValue &&
+		labels[v1alpha1.InstallerSetType] == v1alpha1.PrunerResourceName
+}
+
+// ensureCronPrunerInstallerSetAbsent removes the job-pruner RBAC
+// InstallerSet. NotFound is success. A set that is still present after the
+// delete call returns REQUEUE_EVENT_AFTER so the caller retries while its
+// finalizer removes the RBAC. Each object is checked again before delete so
+// a broad list cannot remove another component's InstallerSet.
+func (r *Reconciler) ensureCronPrunerInstallerSetAbsent(ctx context.Context) error {
+	labelSelector, err := common.LabelSelector(prunerInstallerSetLabel)
+	if err != nil {
+		return err
+	}
+	sets := r.operatorClientSet.OperatorV1alpha1().TektonInstallerSets()
+	list, err := sets.List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	if err != nil {
+		return err
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if !isCronPrunerInstallerSet(item) || item.DeletionTimestamp != nil {
+			continue
+		}
+		if err := sets.Delete(ctx, item.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	remaining, err := sets.List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	if err != nil {
+		return err
+	}
+	for i := range remaining.Items {
+		if isCronPrunerInstallerSet(&remaining.Items[i]) {
+			return v1alpha1.REQUEUE_EVENT_AFTER
+		}
+	}
 	return nil
 }
 
